@@ -1,0 +1,40 @@
+# Optional: one document per installed program, per host.
+# Paste into Kibana > Dev Tools > Console and run each request in order.
+
+# 1. Destination index. "Latest" transforms do not copy mappings, so set them here.
+PUT system-audit-current-software
+{
+  "mappings": {
+    "dynamic_templates": [
+      { "ips": { "path_match": "host.ip", "mapping": { "type": "ip" } } },
+      { "strings": { "match_mapping_type": "string", "mapping": { "type": "keyword", "ignore_above": 1024 } } }
+    ],
+    "properties": {
+      "@timestamp": { "type": "date" },
+      "event": { "properties": { "ingested": { "type": "date" } } },
+      "package": { "properties": { "installed": { "type": "date" }, "size": { "type": "long" } } },
+      "system_audit": { "properties": { "package": { "properties": { "installtime": { "type": "date" }, "size": { "type": "long" } } } } }
+    }
+  }
+}
+
+# 2. Keep the newest record for each host and program name.
+#    Records not seen for 7 days are deleted, which clears retired hosts.
+PUT _transform/system-audit-current-software
+{
+  "source": {
+    "index": "logs-system_audit.package-*",
+    "query": { "bool": { "filter": [
+      { "range": { "@timestamp": { "gte": "now-7d" } } },
+      { "exists": { "field": "package.name" } }
+    ] } }
+  },
+  "dest": { "index": "system-audit-current-software" },
+  "latest": { "unique_key": ["host.id", "package.name"], "sort": "@timestamp" },
+  "frequency": "5m",
+  "sync": { "time": { "field": "event.ingested", "delay": "60s" } },
+  "retention_policy": { "time": { "field": "@timestamp", "max_age": "7d" } }
+}
+
+# 3. Start it.
+POST _transform/system-audit-current-software/_start

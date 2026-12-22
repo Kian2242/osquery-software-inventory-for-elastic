@@ -1,0 +1,431 @@
+# Windows System Audit via Osquery Manager
+# Paste into Kibana > Dev Tools > Console and run each request in order.
+
+# 1. Install System Audit's index template, pipeline and dashboards. Skip if already installed.
+#    Do NOT add System Audit to a Windows agent policy: its collector fails there.
+POST kbn:/api/fleet/epm/packages/system_audit
+{}
+
+# 2. The conversion pipeline.
+PUT _ingest/pipeline/system-audit-osquery
+{
+  "description": "Convert tagged Osquery software results to System Audit package events. Inventory is rerouted; changes stay here for the transform to pair up",
+  "processors": [
+    {
+      "script": {
+        "lang": "painless",
+        "source": """
+def meta = ctx.osquery_meta;
+boolean baseline = meta.type == 'snapshot' || meta.counter == 0;
+String action; String type; String verb;
+if (baseline) {
+  if (meta.action == 'removed') { ctx.skip_reason = 'baseline removal'; return; }
+  action = 'existing_package'; type = 'info'; verb = 'is already installed';
+} else if (meta.action == 'added') {
+  action = 'package_installed'; type = 'installation'; verb = 'installed';
+} else if (meta.action == 'removed') {
+  action = 'package_removed'; type = 'deletion'; verb = 'removed';
+} else {
+  throw new IllegalArgumentException('unexpected osquery action: ' + meta.action);
+}
+def p = ctx.package;
+p.values().removeIf(v -> v == null || v == '');
+String name = p.name.toString();
+String version = p.version == null ? '' : p.version.toString();
+
+ctx.event.kind = baseline ? 'state' : 'event';
+ctx.event.category = ['package'];
+ctx.event.type = [type];
+ctx.event.action = action;
+ctx.event.module = 'system';
+if (ctx.response_id != null) { ctx.event.id = ctx.response_id; }
+ctx.message = 'Package ' + name + ' (' + version + ') ' + verb;
+
+def a = new HashMap();
+a.name = name;
+a.version = version;
+if (p.architecture != null) { a.arch = p.architecture; }
+if (p.size != null) { p.size = Long.parseLong(p.size.toString()); a.size = p.size; }
+if (p.installed != null) { a.installtime = p.installed; }
+if (p.reference != null) { a.url = p.reference; }
+if (p.description != null) { a.summary = p.description; }
+
+if (ctx.host?.id != null) {
+  // Same algorithm as Auditbeat: first 12 bytes of sha256(host.id + name + version), base64.
+  String hex = (ctx.host.id + name + version).sha256();
+  String abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  StringBuilder sb = new StringBuilder();
+  for (int i = 0; i < 24; i += 3) {
+    int n = Integer.parseInt(hex.substring(i, i + 3), 16);
+    sb.append(abc.charAt(n / 64));
+    sb.append(abc.charAt(n % 64));
+  }
+  a.entity_id = sb.toString();
+}
+ctx.system = ['audit': ['package': a]];
+
+// Stable _id: if the agent re-sends a batch, Elasticsearch rejects the copy.
+if (ctx.response_id != null && ctx.agent?.id != null) {
+  ctx._id = (ctx.agent.id + '|' + ctx.response_id + '|' + action + '|' + name + '|' + version + '|' + p.architecture).sha256();
+}
+"""
+      }
+    },
+    {
+      "drop": {
+        "if": "ctx.skip_reason != null"
+      }
+    },
+    {
+      "remove": {
+        "if": "ctx.event?.kind == 'state'",
+        "field": [
+          "osquery",
+          "osquery_meta",
+          "action_data",
+          "action_id",
+          "schedule_id",
+          "response_id",
+          "space_id",
+          "pack_id",
+          "pack_name",
+          "query_name",
+          "type"
+        ],
+        "ignore_missing": true
+      }
+    },
+    {
+      "reroute": {
+        "if": "ctx.event?.kind == 'state'",
+        "dataset": "system_audit.package"
+      }
+    }
+  ],
+  "on_failure": [
+    {
+      "set": {
+        "field": "event.kind",
+        "value": "pipeline_error"
+      }
+    },
+    {
+      "append": {
+        "field": "error.message",
+        "value": "system-audit-osquery: {{{ _ingest.on_failure_message }}}"
+      }
+    }
+  ]
+}
+
+# 3. Check for an existing Osquery custom pipeline. A 404 is the normal answer.
+GET _ingest/pipeline/logs-osquery_manager.result@custom
+
+# 4. Hook the pipeline in, for tagged documents only.
+#    If request 3 returned a pipeline, add this processor to it instead: this PUT replaces it.
+PUT _ingest/pipeline/logs-osquery_manager.result@custom
+{
+  "description": "Custom processing for Osquery Manager results",
+  "processors": [
+    {
+      "pipeline": {
+        "name": "system-audit-osquery",
+        "if": "ctx.tags != null && ctx.tags.contains('osquery-system-audit')"
+      }
+    }
+  ]
+}
+
+# 5. The pipeline that writes finished install, update and removal events.
+PUT _ingest/pipeline/system-audit-osquery-changes
+{
+  "description": "Turn paired Osquery changes into System Audit package events",
+  "processors": [
+    {
+      "drop": {
+        "if": "ctx.r == null || ctx.r.skip == true"
+      }
+    },
+    {
+      "script": {
+        "lang": "painless",
+        "source": """
+def r = ctx.r;
+def d = r.doc;
+def types = ['package_installed': 'installation', 'package_removed': 'deletion', 'package_updated': 'change'];
+def verbs = ['package_installed': 'installed', 'package_removed': 'removed', 'package_updated': 'updated'];
+for (k in ['@timestamp', 'agent', 'elastic_agent', 'host', 'package', 'tags']) { if (d[k] != null) { ctx[k] = d[k]; } }
+def a = d.system.audit.package;
+// Normally one version. Several versions of one name in the same run are kept as a list.
+if (r.versions.size() > 1) { a.version = r.versions; ctx.package.version = r.versions; a.entity_id = r.ids; }
+ctx.system_audit = ['package': a];
+ctx.event = ['kind': 'event', 'category': ['package'], 'type': [types[r.action]], 'action': r.action,
+  'module': 'system', 'dataset': 'system_audit.package', 'ingested': d.event.ingested];
+if (d.event.agent_id_status != null) { ctx.event.agent_id_status = d.event.agent_id_status; }
+ctx.message = 'Package ' + a.name + ' (' + String.join(', ', r.versions) + ') ' + verbs[r.action];
+ctx.data_stream = ['type': 'logs', 'dataset': 'system_audit.package', 'namespace': d.data_stream?.namespace ?: 'default'];
+ctx.ecs = ['version': '8.17.0'];
+ctx.input = ['type': 'audit/system'];
+ctx.remove('r');
+ctx.remove('group');
+"""
+      }
+    }
+  ]
+}
+
+# 6. The index for those events. Its alias makes it part of logs-system_audit.package-*.
+PUT logs-system_audit_osquery_changes
+{
+  "aliases": {
+    "logs-system_audit.package-osquery": {}
+  },
+  "mappings": {
+    "dynamic_templates": [
+      {
+        "ips": {
+          "path_match": "host.ip",
+          "mapping": {
+            "type": "ip"
+          }
+        }
+      },
+      {
+        "strings": {
+          "match_mapping_type": "string",
+          "mapping": {
+            "type": "keyword",
+            "ignore_above": 1024
+          }
+        }
+      }
+    ],
+    "date_detection": false,
+    "properties": {
+      "@timestamp": {
+        "type": "date"
+      },
+      "message": {
+        "type": "match_only_text"
+      },
+      "event": {
+        "properties": {
+          "ingested": {
+            "type": "date"
+          }
+        }
+      },
+      "package": {
+        "properties": {
+          "installed": {
+            "type": "date"
+          },
+          "size": {
+            "type": "long"
+          }
+        }
+      },
+      "system_audit": {
+        "properties": {
+          "package": {
+            "properties": {
+              "installtime": {
+                "type": "date"
+              },
+              "size": {
+                "type": "long"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+# 7. The transform that pairs old and new versions into package_updated.
+PUT _transform/system-audit-osquery-changes
+{
+  "source": {
+    "index": "logs-osquery_manager.result-*",
+    "query": {
+      "bool": {
+        "filter": [
+          {
+            "term": {
+              "tags": "osquery-system-audit"
+            }
+          },
+          {
+            "term": {
+              "event.kind": "event"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "dest": {
+    "index": "logs-system_audit_osquery_changes",
+    "pipeline": "system-audit-osquery-changes"
+  },
+  "frequency": "1m",
+  "sync": {
+    "time": {
+      "field": "event.ingested",
+      "delay": "60s"
+    }
+  },
+  "pivot": {
+    "group_by": {
+      "group.agent": {
+        "terms": {
+          "field": "agent.id"
+        }
+      },
+      "group.run": {
+        "terms": {
+          "field": "event.id"
+        }
+      },
+      "group.name": {
+        "terms": {
+          "field": "package.name"
+        }
+      }
+    },
+    "aggregations": {
+      "r": {
+        "scripted_metric": {
+          "init_script": "state.d = []",
+          "map_script": "state.d.add(new HashMap(params['_source']))",
+          "combine_script": "return state.d",
+          "reduce_script": """
+// Same rule as System Audit: a name with both a removed and an added version is an update.
+def added = []; def removed = [];
+for (s in states) { if (s == null) continue; for (d in s) { (d.event.action == 'package_removed' ? removed : added).add(d); } }
+def av = new HashSet(); for (d in added) { av.add(d.system.audit.package.version); }
+def rv = new HashSet(); for (d in removed) { rv.add(d.system.audit.package.version); }
+// Same version on both sides means only metadata changed, for example the install date.
+added.removeIf(d -> rv.contains(d.system.audit.package.version));
+removed.removeIf(d -> av.contains(d.system.audit.package.version));
+if (added.isEmpty() && removed.isEmpty()) { return ['skip': true]; }
+String action = added.isEmpty() ? 'package_removed' : (removed.isEmpty() ? 'package_installed' : 'package_updated');
+def docs = added.isEmpty() ? removed : added;
+docs.sort((x, y) -> x.system.audit.package.version.compareTo(y.system.audit.package.version));
+return ['skip': false, 'action': action, 'doc': docs[docs.size() - 1],
+  'versions': docs.stream().map(d -> d.system.audit.package.version).distinct().collect(Collectors.toList()),
+  'ids': docs.stream().map(d -> d.system.audit.package.entity_id).filter(i -> i != null).distinct().collect(Collectors.toList())];
+"""
+        }
+      }
+    }
+  }
+}
+
+# 8. Start the transform.
+POST _transform/system-audit-osquery-changes/_start
+
+# 9. BEFORE this request, grant the reroute permission (README, step 3), or data is lost.
+#    Replace YOUR_AGENT_POLICY_ID. It is in the URL of the policy's page in Fleet.
+POST kbn:/api/osquery/packs
+{
+  "name": "windows-system-audit",
+  "description": "Windows software inventory and changes, in System Audit format",
+  "enabled": true,
+  "policy_ids": [
+    "YOUR_AGENT_POLICY_ID"
+  ],
+  "queries": {
+    "software_changes": {
+      "query": "SELECT name, COALESCE(version, '') AS version, arch, CASE WHEN MAX(msi) = '1' THEN 'msi' ELSE 'exe' END AS type, MAX(comments) AS summary, MAX(url) AS url, MAX(CAST(size_kb AS INTEGER)) * 1024 AS size, CASE WHEN MAX(install_date) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' THEN substr(MAX(install_date), 1, 4) || '-' || substr(MAX(install_date), 5, 2) || '-' || substr(MAX(install_date), 7, 2) END AS installed FROM (SELECT key, 'x86_64' AS arch, MAX(CASE WHEN name = 'DisplayName' THEN data END) AS name, MAX(CASE WHEN name = 'DisplayVersion' THEN data END) AS version, MAX(CASE WHEN name = 'URLInfoAbout' THEN data END) AS url, MAX(CASE WHEN name = 'InstallDate' THEN data END) AS install_date, MAX(CASE WHEN name = 'EstimatedSize' THEN data END) AS size_kb, MAX(CASE WHEN name = 'Comments' THEN data END) AS comments, MAX(CASE WHEN name = 'WindowsInstaller' THEN data END) AS msi FROM registry WHERE key LIKE 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%' GROUP BY key UNION ALL SELECT key, 'x86' AS arch, MAX(CASE WHEN name = 'DisplayName' THEN data END) AS name, MAX(CASE WHEN name = 'DisplayVersion' THEN data END) AS version, MAX(CASE WHEN name = 'URLInfoAbout' THEN data END) AS url, MAX(CASE WHEN name = 'InstallDate' THEN data END) AS install_date, MAX(CASE WHEN name = 'EstimatedSize' THEN data END) AS size_kb, MAX(CASE WHEN name = 'Comments' THEN data END) AS comments, MAX(CASE WHEN name = 'WindowsInstaller' THEN data END) AS msi FROM registry WHERE key LIKE 'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%' GROUP BY key) WHERE name IS NOT NULL AND name <> '' GROUP BY name, version, arch;",
+      "interval": 120,
+      "timeout": 60,
+      "platform": "windows",
+      "snapshot": false,
+      "removed": true,
+      "ecs_mapping": {
+        "package.size": {
+          "field": "size"
+        },
+        "package.installed": {
+          "field": "installed"
+        },
+        "package.reference": {
+          "field": "url"
+        },
+        "package.description": {
+          "field": "summary"
+        },
+        "package.name": {
+          "field": "name"
+        },
+        "package.version": {
+          "field": "version"
+        },
+        "package.architecture": {
+          "field": "arch"
+        },
+        "package.type": {
+          "field": "type"
+        },
+        "event.category": {
+          "value": [
+            "package"
+          ]
+        },
+        "tags": {
+          "value": [
+            "osquery-system-audit",
+            "audit-system-package"
+          ]
+        }
+      }
+    },
+    "software_inventory": {
+      "query": "SELECT name, COALESCE(version, '') AS version, arch, CASE WHEN MAX(msi) = '1' THEN 'msi' ELSE 'exe' END AS type, MAX(comments) AS summary, MAX(url) AS url, MAX(CAST(size_kb AS INTEGER)) * 1024 AS size, CASE WHEN MAX(install_date) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' THEN substr(MAX(install_date), 1, 4) || '-' || substr(MAX(install_date), 5, 2) || '-' || substr(MAX(install_date), 7, 2) END AS installed FROM (SELECT key, 'x86_64' AS arch, MAX(CASE WHEN name = 'DisplayName' THEN data END) AS name, MAX(CASE WHEN name = 'DisplayVersion' THEN data END) AS version, MAX(CASE WHEN name = 'URLInfoAbout' THEN data END) AS url, MAX(CASE WHEN name = 'InstallDate' THEN data END) AS install_date, MAX(CASE WHEN name = 'EstimatedSize' THEN data END) AS size_kb, MAX(CASE WHEN name = 'Comments' THEN data END) AS comments, MAX(CASE WHEN name = 'WindowsInstaller' THEN data END) AS msi FROM registry WHERE key LIKE 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%' GROUP BY key UNION ALL SELECT key, 'x86' AS arch, MAX(CASE WHEN name = 'DisplayName' THEN data END) AS name, MAX(CASE WHEN name = 'DisplayVersion' THEN data END) AS version, MAX(CASE WHEN name = 'URLInfoAbout' THEN data END) AS url, MAX(CASE WHEN name = 'InstallDate' THEN data END) AS install_date, MAX(CASE WHEN name = 'EstimatedSize' THEN data END) AS size_kb, MAX(CASE WHEN name = 'Comments' THEN data END) AS comments, MAX(CASE WHEN name = 'WindowsInstaller' THEN data END) AS msi FROM registry WHERE key LIKE 'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%' GROUP BY key UNION ALL SELECT key, '' AS arch, MAX(CASE WHEN name = 'DisplayName' THEN data END) AS name, MAX(CASE WHEN name = 'DisplayVersion' THEN data END) AS version, MAX(CASE WHEN name = 'URLInfoAbout' THEN data END) AS url, MAX(CASE WHEN name = 'InstallDate' THEN data END) AS install_date, MAX(CASE WHEN name = 'EstimatedSize' THEN data END) AS size_kb, MAX(CASE WHEN name = 'Comments' THEN data END) AS comments, MAX(CASE WHEN name = 'WindowsInstaller' THEN data END) AS msi FROM registry WHERE key LIKE 'HKEY_USERS\\%\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%' GROUP BY key) WHERE name IS NOT NULL AND name <> '' GROUP BY name, version, arch;",
+      "interval": 43200,
+      "timeout": 60,
+      "platform": "windows",
+      "snapshot": true,
+      "removed": false,
+      "ecs_mapping": {
+        "package.size": {
+          "field": "size"
+        },
+        "package.installed": {
+          "field": "installed"
+        },
+        "package.reference": {
+          "field": "url"
+        },
+        "package.description": {
+          "field": "summary"
+        },
+        "package.name": {
+          "field": "name"
+        },
+        "package.version": {
+          "field": "version"
+        },
+        "package.architecture": {
+          "field": "arch"
+        },
+        "package.type": {
+          "field": "type"
+        },
+        "event.category": {
+          "value": [
+            "package"
+          ]
+        },
+        "tags": {
+          "value": [
+            "osquery-system-audit",
+            "audit-system-package"
+          ]
+        }
+      }
+    }
+  }
+}

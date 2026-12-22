@@ -1,0 +1,22 @@
+# Removes everything console/setup.txt created, except System Audit itself.
+# First delete the "windows-system-audit" pack in Osquery > Packs.
+# Then paste this into Kibana > Dev Tools > Console and run each request in order.
+
+# 1. Stop and delete the transform.
+POST _transform/system-audit-osquery-changes/_stop?wait_for_completion=true
+
+DELETE _transform/system-audit-osquery-changes
+
+# 2. Unhook the pipeline. If this returns processors other than "system-audit-osquery",
+#    do NOT run the DELETE: edit the pipeline and remove only that processor.
+GET _ingest/pipeline/logs-osquery_manager.result@custom
+
+DELETE _ingest/pipeline/logs-osquery_manager.result@custom
+
+# 3. Delete the two pipelines.
+DELETE _ingest/pipeline/system-audit-osquery
+
+DELETE _ingest/pipeline/system-audit-osquery-changes
+
+# 4. OPTIONAL: this permanently deletes the Windows install, update and removal history.
+DELETE logs-system_audit_osquery_changes
