@@ -149,7 +149,7 @@ You need an encoded API key for a user who can do what is listed in [Before you 
 
 If the list looks right, run it again without `-WhatIf`. If Windows blocks the script because it was downloaded, read it, then run `Unblock-File .\setup.ps1`.
 
-**Status:** tested against a simulated Elasticsearch and Kibana only (`tests/test_setup.py`), not yet on a real cluster. Option A is the method tested on Elastic 9.5.7.
+**Status:** tested with PowerShell 7.7 against a real, single-node Elastic 9.5.7 for Windows, Docker and Kubernetes. It created exactly what is in `console/*.txt`. Not yet tested: Windows PowerShell 5.1 against a real cluster (simulated only, with `tests/test_setup.py`), real agents after a scripted setup, Elastic Cloud, other Elastic versions, and the minimum API key permissions.
 
 ### 5. Check that it works
 
