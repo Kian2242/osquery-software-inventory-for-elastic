@@ -1,6 +1,6 @@
-# Elastic software inventory for Windows, Docker and Kubernetes
+# Osquery software inventory for Elastic
 
-Osquery packs for Elastic Agent that list installed software, record every install, update and removal, and show it all in Elastic's own System Audit dashboard.
+Osquery packs for Windows, Docker and Kubernetes that work with Elastic Agent. They list installed software, record every install, update and removal, and show it all in Elastic's own System Audit dashboard.
 
 ![System Audit dashboard showing Kubernetes packages and changes](images/dashboard-kubernetes.png)
 
@@ -38,7 +38,7 @@ It does **not** look up vulnerabilities (CVEs), or read packages in Alpine and d
 | Kubernetes | [docs/kubernetes.md](docs/kubernetes.md) |
 | Any of them, with screenshots | [`setup-guide.pdf`](setup-guide.pdf) |
 
-Tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0. Pilot each pack on one machine or node before rolling it out. This is a community project, not an Elastic product.
+Tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0. Pilot each pack on one machine or node before rolling it out. This is a community project, not an Elastic product. See [Trademarks](#trademarks).
 
 ## Contents
 
@@ -230,3 +230,9 @@ Delete the `windows-system-audit`, `docker-system-audit` and `kubernetes-system-
 ## License
 
 [MIT](LICENSE)
+
+## Trademarks
+
+This project is not affiliated with, sponsored by or endorsed by Elastic.
+
+Elastic is a trademark of elasticsearch B.V. Elasticsearch and Kibana are trademarks of elasticsearch B.V., registered in the U.S. and in other countries. All other names belong to their respective owners.
