@@ -14,6 +14,7 @@ The main sections cover Windows. For Docker, see [Docker containers](#docker-con
 | `console/docker-setup.txt` | Adds the Docker pack |
 | `console/uninstall.txt` | Removes the setup |
 | `console/optional-current-software.txt` | Optional: an index of what is installed now |
+| `setup-guide.pdf` | Step-by-step screenshots of the whole setup, with results |
 | `images/` | Test screenshots |
 
 ## How it works
@@ -43,7 +44,7 @@ Searches on `logs-system_audit.package-*` include both destinations. Untagged Os
 | Same program name, different version | `event` | `package_updated` |
 | Program gone | `event` | `package_removed` |
 
-Osquery checks for changes every 2 minutes, and the transform adds 1 to 3 minutes. Unchanged software is not sent again between inventories. A batch the agent re-sends is not stored twice.
+Osquery checks for changes every 15 minutes, and the transform adds 1 to 3 minutes. Software installed and removed between two checks is not recorded, and two upgrades between checks show as one. Unchanged software is not sent again between inventories. A batch the agent re-sends is not stored twice.
 
 ## Before you start
 
@@ -93,12 +94,12 @@ Paste `console/setup.txt` into **Dev Tools > Console** and run the requests one 
 
 ### 5. Check that it works
 
-1. Wait about 5 minutes, then search `logs-*` in **Discover**:
+1. Wait about 20 minutes, then search `logs-*` in **Discover**:
 
        data_stream.dataset : "system_audit.package" and host.os.type : "windows"
 
    You should see `existing_package` documents.
-2. Install an older version of a machine-wide program, upgrade it, then remove it. Wait about 5 minutes after each step. You should see `package_installed`, `package_updated` and `package_removed`. Use a program whose name does not contain its version.
+2. Install an older version of a machine-wide program, upgrade it, then remove it. Wait about 20 minutes after each step. You should see `package_installed`, `package_updated` and `package_removed`. Use a program whose name does not contain its version.
 3. Open the **[System Audit] Package Dashboard**, set it to **Last 24 hours**, and filter on `host.os.type : "windows"`.
 
 Leave the pack running on the pilot PC for a day and check its performance before rolling out.
@@ -168,7 +169,7 @@ To collect the Docker host's own packages, add the System Audit integration to t
 - **Alpine and distroless containers cannot be read.** They are listed every 12 hours under the tag above, so check it before treating a container as covered.
 - **Starting or stopping a container** records all its packages as `package_installed` or `package_removed`. Take this into account in alerts. The same happens to every container if Docker is down during a check.
 - **Changing container names** are treated as different containers, so upgrades show as removals and installs. This affects containers started without `--name`, and Docker Swarm tasks.
-- **Containers that stop between checks** (every 2 minutes) can be missed.
+- **Containers that stop between checks** (every 15 minutes) can be missed.
 - **Only deb and rpm packages** are collected, not libraries from npm, pip or similar.
 - **`container.image.name`** becomes a `sha256:` ID if the tag is moved to another image while the container is running.
 - **Install date** is recorded for rpm packages only. In a container it is when the image was built.
@@ -199,6 +200,7 @@ To collect the Docker host's own packages, add the System Audit integration to t
 
 - **Pipelines:** edit `console/setup.txt` and run requests 2 and 5 again.
 - **Transform:** run request 2 in `console/uninstall.txt`, then requests 7 and 8 in `console/setup.txt`. For Docker, use request 1 in `console/uninstall.txt`, then requests 1 and 2 in `console/docker-setup.txt`.
+- **How often it checks:** in **Osquery > Packs**, edit the pack and turn on **Override pack schedule** for **every** query before you click **Update pack**. Set the changes query to `900` (15 minutes) and the others to `43200` (12 hours). If you change only one query, Kibana drops the others' intervals and they run every hour. Changing only the interval does not make hosts send their full list again.
 - **Pack:** edit it in **Osquery > Packs**, and make the same change in its setup file. Changing a query makes each host send its full software list once, as `existing_package`.
 
 ## Uninstall
