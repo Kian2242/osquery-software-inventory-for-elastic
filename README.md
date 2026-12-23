@@ -4,7 +4,7 @@ Elastic's System Audit integration records installed software on Linux and macOS
 
 The main sections cover Windows. For Docker, see [Docker containers](#docker-containers).
 
-**Status:** tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0, using a Linux agent and simulated Windows data. Not yet tested on a real Windows host. Pilot it on one PC first. The Docker pack was tested with a real agent and real Linux containers.
+**Status:** tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0, using a Linux agent and simulated Windows data. The Windows pack is also set up and working on real Windows. The Docker pack was tested with a real agent and real Linux containers. Pilot each pack on one machine before rolling it out.
 
 ## Contents
 
