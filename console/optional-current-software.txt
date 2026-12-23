@@ -1,4 +1,4 @@
-# Optional: one document per installed program, per host.
+# Optional: one document per installed program, per host and per Docker container.
 # Paste into Kibana > Dev Tools > Console and run each request in order.
 
 # 1. Destination index. "Latest" transforms do not copy mappings, so set them here.
@@ -18,7 +18,8 @@ PUT system-audit-current-software
   }
 }
 
-# 2. Keep the newest record for each host and program name.
+# 2. Keep the newest record for each host, container and program name.
+#    container_key is empty for software installed on the host itself.
 #    Records not seen for 7 days are deleted, which clears retired hosts.
 PUT _transform/system-audit-current-software
 {
@@ -27,10 +28,16 @@ PUT _transform/system-audit-current-software
     "query": { "bool": { "filter": [
       { "range": { "@timestamp": { "gte": "now-7d" } } },
       { "exists": { "field": "package.name" } }
-    ] } }
+    ] } },
+    "runtime_mappings": {
+      "container_key": {
+        "type": "keyword",
+        "script": "emit(!doc.containsKey('container.name') || doc['container.name'].size() == 0 ? '' : doc['container.name'].value)"
+      }
+    }
   },
   "dest": { "index": "system-audit-current-software" },
-  "latest": { "unique_key": ["host.id", "package.name"], "sort": "@timestamp" },
+  "latest": { "unique_key": ["host.id", "container_key", "package.name"], "sort": "@timestamp" },
   "frequency": "5m",
   "sync": { "time": { "field": "event.ingested", "delay": "60s" } },
   "retention_policy": { "time": { "field": "@timestamp", "max_age": "7d" } }

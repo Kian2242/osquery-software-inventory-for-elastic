@@ -1,4 +1,5 @@
 # Windows System Audit via Osquery Manager
+# For Docker, run requests 1 to 8 here, then console/docker-setup.txt.
 # Paste into Kibana > Dev Tools > Console and run each request in order.
 
 # 1. Install System Audit's index template, pipeline and dashboards. Skip if already installed.
@@ -39,7 +40,9 @@ ctx.event.type = [type];
 ctx.event.action = action;
 ctx.event.module = 'system';
 if (ctx.response_id != null) { ctx.event.id = ctx.response_id; }
-ctx.message = 'Package ' + name + ' (' + version + ') ' + verb;
+// Set by the Docker pack only. A container's name identifies it, like host.id does for a host.
+String box = ctx.container?.name;
+ctx.message = 'Package ' + name + ' (' + version + ') ' + verb + (box == null ? '' : ' in container ' + box);
 
 def a = new HashMap();
 a.name = name;
@@ -49,10 +52,12 @@ if (p.size != null) { p.size = Long.parseLong(p.size.toString()); a.size = p.siz
 if (p.installed != null) { a.installtime = p.installed; }
 if (p.reference != null) { a.url = p.reference; }
 if (p.description != null) { a.summary = p.description; }
+if (box != null && ctx.osquery?.release != null && ctx.osquery.release != '') { a.release = ctx.osquery.release; }
 
 if (ctx.host?.id != null) {
   // Same algorithm as Auditbeat: first 12 bytes of sha256(host.id + name + version), base64.
-  String hex = (ctx.host.id + name + version).sha256();
+  // The container name is added so that containers on one host get different IDs.
+  String hex = (ctx.host.id + (box == null ? '' : box) + name + version).sha256();
   String abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   StringBuilder sb = new StringBuilder();
   for (int i = 0; i < 24; i += 3) {
@@ -66,7 +71,14 @@ ctx.system = ['audit': ['package': a]];
 
 // Stable _id: if the agent re-sends a batch, Elasticsearch rejects the copy.
 if (ctx.response_id != null && ctx.agent?.id != null) {
-  ctx._id = (ctx.agent.id + '|' + ctx.response_id + '|' + action + '|' + name + '|' + version + '|' + p.architecture).sha256();
+  ctx._id = (ctx.agent.id + '|' + ctx.response_id + '|' + action + '|' + name + '|' + version + '|' + p.architecture
+    + (box == null ? '' : '|' + box + '|' + a.release)).sha256();
+}
+
+// Containers have their own transform, so the Windows one must not pick these up.
+if (box != null) {
+  ctx.tags.removeIf(t -> t == 'osquery-system-audit');
+  ctx.tags.add('osquery-system-audit-docker');
 }
 """
       }
@@ -154,21 +166,29 @@ def r = ctx.r;
 def d = r.doc;
 def types = ['package_installed': 'installation', 'package_removed': 'deletion', 'package_updated': 'change'];
 def verbs = ['package_installed': 'installed', 'package_removed': 'removed', 'package_updated': 'updated'];
-for (k in ['@timestamp', 'agent', 'elastic_agent', 'host', 'package', 'tags']) { if (d[k] != null) { ctx[k] = d[k]; } }
+for (k in ['@timestamp', 'agent', 'elastic_agent', 'host', 'container', 'package', 'tags']) { if (d[k] != null) { ctx[k] = d[k]; } }
 def a = d.system.audit.package;
 // Normally one version. Several versions of one name in the same run are kept as a list.
 if (r.versions.size() > 1) { a.version = r.versions; ctx.package.version = r.versions; a.entity_id = r.ids; }
 ctx.system_audit = ['package': a];
 ctx.event = ['kind': 'event', 'category': ['package'], 'type': [types[r.action]], 'action': r.action,
-  'module': 'system', 'dataset': 'system_audit.package', 'ingested': d.event.ingested];
+  'module': 'system', 'dataset': 'system_audit.package'];
 if (d.event.agent_id_status != null) { ctx.event.agent_id_status = d.event.agent_id_status; }
-ctx.message = 'Package ' + a.name + ' (' + String.join(', ', r.versions) + ') ' + verbs[r.action];
+ctx.message = 'Package ' + a.name + ' (' + String.join(', ', r.versions) + ') ' + verbs[r.action]
+  + (d.container?.name == null ? '' : ' in container ' + d.container.name);
 ctx.data_stream = ['type': 'logs', 'dataset': 'system_audit.package', 'namespace': d.data_stream?.namespace ?: 'default'];
 ctx.ecs = ['version': '8.17.0'];
 ctx.input = ['type': 'audit/system'];
 ctx.remove('r');
 ctx.remove('group');
 """
+      }
+    },
+    {
+      "set": {
+        "description": "Use the write time, so that transforms reading this index do not skip late events",
+        "field": "event.ingested",
+        "value": "{{{_ingest.timestamp}}}"
       }
     }
   ]

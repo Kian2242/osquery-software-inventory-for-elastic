@@ -1,0 +1,237 @@
+# Docker container packages in System Audit format, via Osquery Manager
+# Paste into Kibana > Dev Tools > Console and run each request in order.
+# First run requests 1 to 8 in console/setup.txt.
+# If you set up Windows with an earlier version, run only its requests 2 and 5 again.
+
+# 1. The transform that pairs old and new versions, per container.
+PUT _transform/system-audit-osquery-docker-changes
+{
+  "source": {
+    "index": "logs-osquery_manager.result-*",
+    "query": {
+      "bool": {
+        "filter": [
+          {
+            "term": {
+              "tags": "osquery-system-audit-docker"
+            }
+          },
+          {
+            "term": {
+              "event.kind": "event"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "dest": {
+    "index": "logs-system_audit_osquery_changes",
+    "pipeline": "system-audit-osquery-changes"
+  },
+  "frequency": "1m",
+  "sync": {
+    "time": {
+      "field": "event.ingested",
+      "delay": "60s"
+    }
+  },
+  "pivot": {
+    "group_by": {
+      "group.agent": {
+        "terms": {
+          "field": "agent.id"
+        }
+      },
+      "group.run": {
+        "terms": {
+          "field": "event.id"
+        }
+      },
+      "group.container": {
+        "terms": {
+          "field": "container.name"
+        }
+      },
+      "group.name": {
+        "terms": {
+          "field": "package.name"
+        }
+      }
+    },
+    "aggregations": {
+      "r": {
+        "scripted_metric": {
+          "init_script": "state.d = []",
+          "map_script": "state.d.add(new HashMap(params['_source']))",
+          "combine_script": "return state.d",
+          "reduce_script": """
+String key(def d) { return d.system.audit.package.version + '|' + d.system.audit.package.release; }
+// Same rule as System Audit: a name with both a removed and an added version is an update.
+def added = []; def removed = [];
+for (s in states) { if (s == null) continue; for (d in s) { (d.event.action == 'package_removed' ? removed : added).add(d); } }
+// As in System Audit, a new release of the same version also counts as an update.
+def av = new HashSet(); for (d in added) { av.add(key(d)); }
+def rv = new HashSet(); for (d in removed) { rv.add(key(d)); }
+// Same on both sides: the container was recreated, but this package did not change.
+added.removeIf(d -> rv.contains(key(d)));
+removed.removeIf(d -> av.contains(key(d)));
+if (added.isEmpty() && removed.isEmpty()) { return ['skip': true]; }
+String action = added.isEmpty() ? 'package_removed' : (removed.isEmpty() ? 'package_installed' : 'package_updated');
+def docs = added.isEmpty() ? removed : added;
+docs.sort((x, y) -> x.system.audit.package.version.compareTo(y.system.audit.package.version));
+return ['skip': false, 'action': action, 'doc': docs[docs.size() - 1],
+  'versions': docs.stream().map(d -> d.system.audit.package.version).distinct().collect(Collectors.toList()),
+  'ids': docs.stream().map(d -> d.system.audit.package.entity_id).filter(i -> i != null).distinct().collect(Collectors.toList())];
+"""
+        }
+      }
+    }
+  }
+}
+
+# 2. Start the transform.
+POST _transform/system-audit-osquery-docker-changes/_start
+
+# 3. BEFORE this request, grant the reroute permission (README, step 3), or data is lost.
+#    Replace YOUR_AGENT_POLICY_ID with the policy of your Docker hosts.
+POST kbn:/api/osquery/packs
+{
+  "name": "docker-system-audit",
+  "description": "Packages inside running Docker containers, in System Audit format",
+  "enabled": true,
+  "policy_ids": [
+    "YOUR_AGENT_POLICY_ID"
+  ],
+  "queries": {
+    "container_software_changes": {
+      "query": "SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;",
+      "interval": 120,
+      "timeout": 60,
+      "platform": "linux",
+      "snapshot": false,
+      "removed": true,
+      "ecs_mapping": {
+        "package.name": {
+          "field": "name"
+        },
+        "package.version": {
+          "field": "version"
+        },
+        "package.architecture": {
+          "field": "arch"
+        },
+        "package.type": {
+          "field": "type"
+        },
+        "package.size": {
+          "field": "size"
+        },
+        "package.installed": {
+          "field": "installed"
+        },
+        "container.name": {
+          "field": "container_name"
+        },
+        "container.id": {
+          "field": "container_id"
+        },
+        "container.image.name": {
+          "field": "container_image"
+        },
+        "container.runtime": {
+          "value": "docker"
+        },
+        "event.category": {
+          "value": [
+            "package"
+          ]
+        },
+        "tags": {
+          "value": [
+            "osquery-system-audit",
+            "audit-system-package"
+          ]
+        }
+      }
+    },
+    "container_software_inventory": {
+      "query": "SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;",
+      "interval": 43200,
+      "timeout": 60,
+      "platform": "linux",
+      "snapshot": true,
+      "removed": false,
+      "ecs_mapping": {
+        "package.name": {
+          "field": "name"
+        },
+        "package.version": {
+          "field": "version"
+        },
+        "package.architecture": {
+          "field": "arch"
+        },
+        "package.type": {
+          "field": "type"
+        },
+        "package.size": {
+          "field": "size"
+        },
+        "package.installed": {
+          "field": "installed"
+        },
+        "container.name": {
+          "field": "container_name"
+        },
+        "container.id": {
+          "field": "container_id"
+        },
+        "container.image.name": {
+          "field": "container_image"
+        },
+        "container.runtime": {
+          "value": "docker"
+        },
+        "event.category": {
+          "value": [
+            "package"
+          ]
+        },
+        "tags": {
+          "value": [
+            "osquery-system-audit",
+            "audit-system-package"
+          ]
+        }
+      }
+    },
+    "containers_not_readable": {
+      "query": "SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, 'no readable package database' AS reason FROM docker_containers c WHERE c.pid > 0 AND c.id NOT IN (SELECT c.id FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid UNION SELECT c.id FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid);",
+      "interval": 43200,
+      "timeout": 60,
+      "platform": "linux",
+      "snapshot": true,
+      "removed": false,
+      "ecs_mapping": {
+        "container.name": {
+          "field": "container_name"
+        },
+        "container.id": {
+          "field": "container_id"
+        },
+        "container.image.name": {
+          "field": "container_image"
+        },
+        "container.runtime": {
+          "value": "docker"
+        },
+        "tags": {
+          "value": [
+            "docker-packages-not-readable"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,14 +1,17 @@
-# Windows software auditing in Elastic, in System Audit format
+# Windows and Docker software auditing in Elastic, in System Audit format
 
-Elastic's System Audit integration records installed software on Linux and macOS, but its collector does not run on Windows. This setup uses Osquery Manager to collect the same information from Windows, and stores it so that the System Audit dashboards and searches include it.
+Elastic's System Audit integration records installed software on Linux and macOS, but its collector does not run on Windows. It also cannot see inside containers. This setup uses Osquery Manager to collect the same information from Windows hosts and running Docker containers, and stores it so that the System Audit dashboards and searches include it.
 
-**Status:** tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0, using a Linux agent and simulated Windows data. Not yet tested on a real Windows host. Pilot it on one PC first.
+The main sections cover Windows. For Docker, see [Docker containers](#docker-containers).
+
+**Status:** tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0, using a Linux agent and simulated Windows data. Not yet tested on a real Windows host. Pilot it on one PC first. The Docker pack was tested with a real agent and real Linux containers.
 
 ## Contents
 
 | File | Purpose |
 |---|---|
 | `console/setup.txt` | All setup requests, in order |
+| `console/docker-setup.txt` | Adds the Docker pack |
 | `console/uninstall.txt` | Removes the setup |
 | `console/optional-current-software.txt` | Optional: an index of what is installed now |
 | `images/` | Test screenshots |
@@ -118,13 +121,60 @@ The dashboard's **Package Count** counts everything seen in the time range, incl
 
 ```esql
 FROM logs-system_audit.package-*
-| INLINE STATS latest = MAX(@timestamp) BY host.id, package.name
+| EVAL container = COALESCE(container.name, "")
+| INLINE STATS latest = MAX(@timestamp) BY host.id, container, package.name
 | WHERE @timestamp == latest AND event.action != "package_removed"
-| STATS last_seen = MAX(@timestamp) BY host.name, package.name, package.version
-| SORT host.name, package.name
+| STATS last_seen = MAX(@timestamp) BY host.name, container, package.name, package.version
+| SORT host.name, container, package.name
 ```
 
-If you need that list often, or want alerts on it, use `console/optional-current-software.txt`.
+`container` is empty for software installed on the host itself.
+
+If you need that list often, or want alerts on it, use `console/optional-current-software.txt`. If you installed that index before Docker support was added, stop and delete the `system-audit-current-software` transform and its index, then run the file again.
+
+## Docker containers
+
+The Docker pack runs on the **Docker host** and reads the package databases of running Linux containers. It uses the same pipelines, index and dashboard as Windows.
+
+A container is identified by host and container name. Replacing `web` with a newer image therefore shows `package_updated` for the packages that changed, and nothing for the rest.
+
+### Set up Docker
+
+1. Install Elastic Agent directly on the Docker host, running as root. Add Osquery Manager to its policy.
+2. In **Osquery > Live queries**, run this on one Docker host and check the result:
+
+```sql
+SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;
+```
+
+3. Grant the reroute permission on that policy ([step 3](#3-grant-the-reroute-permission)).
+4. Run requests 1 to 8 in `console/setup.txt`. If you set up Windows with an earlier version, run only requests 2 and 5 again. Windows collection keeps working as before, and request 5 also fixes removed software staying listed in the optional current software index.
+5. Run `console/docker-setup.txt`, replacing `YOUR_AGENT_POLICY_ID` first.
+
+To collect the Docker host's own packages, add the System Audit integration to the same policy.
+
+### Find Docker data
+
+| To see | Filter |
+|---|---|
+| Container packages only | `container.name : *` |
+| Host packages only | `not container.name : *` |
+| Containers that could not be read, in `logs-osquery_manager.result-*` | `tags : "docker-packages-not-readable"` |
+
+**The System Audit dashboard adds container packages to the Docker host's totals.** Use the filters above to separate them.
+
+### Docker limits
+
+- **Alpine and distroless containers cannot be read.** They are listed every 12 hours under the tag above, so check it before treating a container as covered.
+- **Starting or stopping a container** records all its packages as `package_installed` or `package_removed`. Take this into account in alerts. The same happens to every container if Docker is down during a check.
+- **Changing container names** are treated as different containers, so upgrades show as removals and installs. This affects containers started without `--name`, and Docker Swarm tasks.
+- **Containers that stop between checks** (every 2 minutes) can be missed.
+- **Only deb and rpm packages** are collected, not libraries from npm, pip or similar.
+- **`container.image.name`** becomes a `sha256:` ID if the tag is moved to another image while the container is running.
+- **Install date** is recorded for rpm packages only. In a container it is when the image was built.
+- **Entity ID** also includes the container name, so the same package in two containers has two IDs.
+- **The agent log** repeats `Failed to open the dpkg database` for distroless containers. This is expected.
+- Windows containers, Podman and Kubernetes have not been tested.
 
 ## Limits and differences from System Audit
 
@@ -142,15 +192,19 @@ If you need that list often, or want alerts on it, use `console/optional-current
 | Problem | Check |
 |---|---|
 | No data at all | Step 3, then search the agent logs for `is unauthorized for API key` |
-| Inventory arrives but changes do not | The transform `system-audit-osquery-changes` is started and healthy, in **Stack Management > Transforms** |
+| Inventory arrives but changes do not | The transform `system-audit-osquery-changes` (Docker: `system-audit-osquery-docker-changes`) is started and healthy, in **Stack Management > Transforms** |
 | Inventory documents stay in the Osquery results index | `error.message` and `tags` on those documents |
 
 ## Making changes
 
 - **Pipelines:** edit `console/setup.txt` and run requests 2 and 5 again.
-- **Transform:** run the first two requests in `console/uninstall.txt`, then requests 7 and 8 in `console/setup.txt`.
-- **Pack:** edit it in **Osquery > Packs**, and make the same change in `console/setup.txt`. Changing a query makes each host send its full software list once, as `existing_package`.
+- **Transform:** run request 2 in `console/uninstall.txt`, then requests 7 and 8 in `console/setup.txt`. For Docker, use request 1 in `console/uninstall.txt`, then requests 1 and 2 in `console/docker-setup.txt`.
+- **Pack:** edit it in **Osquery > Packs**, and make the same change in its setup file. Changing a query makes each host send its full software list once, as `existing_package`.
 
 ## Uninstall
 
-Delete the `windows-system-audit` pack in **Osquery > Packs**, then follow `console/uninstall.txt`. You can then remove the reroute permission from each policy.
+To remove Docker only, delete the `docker-system-audit` pack and run request 1 in `console/uninstall.txt`. Leave the rest: Windows uses it.
+
+To remove everything:
+
+Delete the `windows-system-audit` and `docker-system-audit` packs in **Osquery > Packs**, then follow `console/uninstall.txt`. You can then remove the reroute permission from each policy.
