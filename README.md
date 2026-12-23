@@ -1,10 +1,44 @@
-# Windows, Docker and Kubernetes software auditing in Elastic, in System Audit format
+# Elastic software inventory for Windows, Docker and Kubernetes
 
-Elastic's System Audit integration records installed software on Linux and macOS, but its collector does not run on Windows. It also cannot see inside containers. This setup uses Osquery Manager to collect the same information from Windows hosts and running Docker and Kubernetes containers, and stores it so that the System Audit dashboards and searches include it.
+Osquery packs for Elastic Agent that list installed software, record every install, update and removal, and show it all in Elastic's own System Audit dashboard.
 
-The main sections cover Windows. For containers, see [Docker containers](#docker-containers) and [Kubernetes containers](#kubernetes-containers).
+![System Audit dashboard showing Kubernetes packages and changes](images/dashboard-kubernetes.png)
 
-**Status:** tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0, using a Linux agent and simulated Windows data. The Windows pack is also set up and working on real Windows. The Docker pack was tested with a real agent and real Linux containers. Pilot each pack on one machine before rolling it out.
+## The problem it fixes
+
+Elastic's **System Audit** integration tracks installed packages, but its collector does not run on Windows and cannot see inside containers. That leaves you unable to answer questions like these in Kibana:
+
+- Which PCs still have the vulnerable version of this program?
+- When was this software installed, updated or removed, and on which machine?
+- Which containers are running an old version of OpenSSL?
+
+Osquery can read this data, but its results land in a separate index, in a different format, and an upgrade shows up as an unrelated removal and install.
+
+## What it does
+
+| | Reads | Status |
+|---|---|---|
+| **Windows** | Installed programs, from the registry | Working on real Windows |
+| **Docker** | deb and rpm packages in running containers | Tested with real containers |
+| **Kubernetes** | deb and rpm packages in running pods | Tested on a one-node k3s cluster. Not yet tested on Talos, EKS, AKS, GKE or OpenShift |
+
+- **Uses what you already have:** Elastic Agent, Fleet, Osquery Manager and the System Audit dashboard. There is no extra agent and no new dashboard.
+- **Shows upgrades as upgrades:** one `package_updated` event instead of a removal and an install.
+- **Avoids duplicates:** changes are checked every 15 minutes, and the full list is sent every 12 hours.
+- **Follows Kubernetes workloads:** a pod that restarts or moves to another node is not reported as a change.
+
+It does **not** look up vulnerabilities (CVEs), or read packages in Alpine and distroless containers. See the limits for [Windows](#limits-and-differences-from-system-audit) and [Kubernetes](#kubernetes-limits).
+
+## Get started
+
+| To set up | Go to |
+|---|---|
+| Windows | [Before you start](#before-you-start), then [Setup](#setup) |
+| Docker | [Docker containers](#docker-containers) |
+| Kubernetes | [Kubernetes containers](#kubernetes-containers) |
+| Any of them, with screenshots | [`setup-guide.pdf`](setup-guide.pdf) |
+
+Tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0. Pilot each pack on one machine or node before rolling it out. This is a community project, not an Elastic product.
 
 ## Contents
 
@@ -16,7 +50,7 @@ The main sections cover Windows. For containers, see [Docker containers](#docker
 | `kubernetes/agent-permissions.yaml` | Permissions the Kubernetes agents need |
 | `console/uninstall.txt` | Removes the setup |
 | `console/optional-current-software.txt` | Optional: an index of what is installed now |
-| `setup-guide.pdf` | Step-by-step screenshots of the Windows and Docker setup, with results |
+| `setup-guide.pdf` | Step-by-step screenshots of the Windows, Docker and Kubernetes setup, with results |
 | `images/` | Test screenshots |
 
 ## How it works
@@ -186,8 +220,6 @@ The Kubernetes pack runs in the Elastic Agent DaemonSet, one agent per node, and
 It does not depend on Docker or on one Kubernetes distribution. It finds containers through the Linux kernel and the log links that kubelet creates in `/var/log/containers`.
 
 **Status:** tested end to end on k3s 1.32 (containerd) with one real node, and with simulated data for several nodes. The agent ran as a DaemonSet pod with the permissions file below. It has **not** been run on Talos. Talos creates the same log links, but pilot it there first. EKS, AKS, GKE and OpenShift have not been tested either.
-
-![System Audit dashboard filtered to Kubernetes](images/dashboard-kubernetes.png)
 
 ### What it needs
 
