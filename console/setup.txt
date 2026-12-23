@@ -40,7 +40,7 @@ ctx.event.type = [type];
 ctx.event.action = action;
 ctx.event.module = 'system';
 if (ctx.response_id != null) { ctx.event.id = ctx.response_id; }
-// Set by the Docker pack only. A container's name identifies it, like host.id does for a host.
+// Set by the Docker and Kubernetes packs only. A container's name identifies it, like host.id does for a host.
 String box = ctx.container?.name;
 ctx.message = 'Package ' + name + ' (' + version + ') ' + verb + (box == null ? '' : ' in container ' + box);
 
@@ -54,10 +54,12 @@ if (p.reference != null) { a.url = p.reference; }
 if (p.description != null) { a.summary = p.description; }
 if (box != null && ctx.osquery?.release != null && ctx.osquery.release != '') { a.release = ctx.osquery.release; }
 
-if (ctx.host?.id != null) {
+// An agent running in a pod may not know its node's machine ID.
+String hostId = ctx.host?.id != null ? ctx.host.id : (ctx.orchestrator?.type == 'kubernetes' ? ctx.agent?.id : null);
+if (hostId != null) {
   // Same algorithm as Auditbeat: first 12 bytes of sha256(host.id + name + version), base64.
   // The container name is added so that containers on one host get different IDs.
-  String hex = (ctx.host.id + (box == null ? '' : box) + name + version).sha256();
+  String hex = (hostId + (box == null ? '' : box) + name + version).sha256();
   String abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   StringBuilder sb = new StringBuilder();
   for (int i = 0; i < 24; i += 3) {
@@ -78,7 +80,7 @@ if (ctx.response_id != null && ctx.agent?.id != null) {
 // Containers have their own transform, so the Windows one must not pick these up.
 if (box != null) {
   ctx.tags.removeIf(t -> t == 'osquery-system-audit');
-  ctx.tags.add('osquery-system-audit-docker');
+  ctx.tags.add(ctx.orchestrator?.type == 'kubernetes' ? 'osquery-system-audit-kubernetes' : 'osquery-system-audit-docker');
 }
 """
       }
@@ -164,14 +166,14 @@ PUT _ingest/pipeline/system-audit-osquery-changes
         "source": """
 def r = ctx.r;
 def d = r.doc;
-def types = ['package_installed': 'installation', 'package_removed': 'deletion', 'package_updated': 'change'];
-def verbs = ['package_installed': 'installed', 'package_removed': 'removed', 'package_updated': 'updated'];
-for (k in ['@timestamp', 'agent', 'elastic_agent', 'host', 'container', 'package', 'tags']) { if (d[k] != null) { ctx[k] = d[k]; } }
-def a = d.system.audit.package;
+def types = ['package_installed': 'installation', 'package_removed': 'deletion', 'package_updated': 'change', 'existing_package': 'info'];
+def verbs = ['package_installed': 'installed', 'package_removed': 'removed', 'package_updated': 'updated', 'existing_package': 'is already installed'];
+for (k in ['@timestamp', 'agent', 'elastic_agent', 'host', 'container', 'orchestrator', 'package', 'tags']) { if (d[k] != null) { ctx[k] = d[k]; } }
+def a = d.system_audit != null ? d.system_audit.package : d.system.audit.package;
 // Normally one version. Several versions of one name in the same run are kept as a list.
 if (r.versions.size() > 1) { a.version = r.versions; ctx.package.version = r.versions; a.entity_id = r.ids; }
 ctx.system_audit = ['package': a];
-ctx.event = ['kind': 'event', 'category': ['package'], 'type': [types[r.action]], 'action': r.action,
+ctx.event = ['kind': r.action == 'existing_package' ? 'state' : 'event', 'category': ['package'], 'type': [types[r.action]], 'action': r.action,
   'module': 'system', 'dataset': 'system_audit.package'];
 if (d.event.agent_id_status != null) { ctx.event.agent_id_status = d.event.agent_id_status; }
 ctx.message = 'Package ' + a.name + ' (' + String.join(', ', r.versions) + ') ' + verbs[r.action]
@@ -179,6 +181,8 @@ ctx.message = 'Package ' + a.name + ' (' + String.join(', ', r.versions) + ') ' 
 ctx.data_stream = ['type': 'logs', 'dataset': 'system_audit.package', 'namespace': d.data_stream?.namespace ?: 'default'];
 ctx.ecs = ['version': '8.17.0'];
 ctx.input = ['type': 'audit/system'];
+// Kubernetes only: one document per change, corrected in place while a rollout is still running.
+if (r.start != null) { ctx._id = (ctx.group.space + '|' + ctx.group.container + '|' + ctx.group.name + '|' + r.start).sha256(); }
 ctx.remove('r');
 ctx.remove('group');
 """

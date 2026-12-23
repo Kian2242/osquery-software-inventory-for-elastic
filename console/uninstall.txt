@@ -1,6 +1,6 @@
-# Removes everything console/setup.txt and console/docker-setup.txt created, except System Audit itself.
-# First delete the "windows-system-audit" and "docker-system-audit" packs in Osquery > Packs.
-# To remove Docker only, delete its pack and run request 1, then stop.
+# Removes everything console/setup.txt, docker-setup.txt and kubernetes-setup.txt created, except System Audit itself.
+# First delete the "windows-system-audit", "docker-system-audit" and "kubernetes-system-audit" packs in Osquery > Packs.
+# To remove Docker only, delete its pack and run request 1. For Kubernetes only, request 2. Then stop.
 # Then paste this into Kibana > Dev Tools > Console and run each request in order.
 
 # 1. Stop and delete the Docker transform. A 404 means Docker was not set up.
@@ -8,21 +8,26 @@ POST _transform/system-audit-osquery-docker-changes/_stop?wait_for_completion=tr
 
 DELETE _transform/system-audit-osquery-docker-changes
 
-# 2. Stop and delete the Windows transform.
+# 2. Stop and delete the Kubernetes transform. A 404 means Kubernetes was not set up.
+POST _transform/system-audit-osquery-kubernetes-changes/_stop?wait_for_completion=true
+
+DELETE _transform/system-audit-osquery-kubernetes-changes
+
+# 3. Stop and delete the Windows transform.
 POST _transform/system-audit-osquery-changes/_stop?wait_for_completion=true
 
 DELETE _transform/system-audit-osquery-changes
 
-# 3. Unhook the pipeline. If this returns processors other than "system-audit-osquery",
+# 4. Unhook the pipeline. If this returns processors other than "system-audit-osquery",
 #    do NOT run the DELETE: edit the pipeline and remove only that processor.
 GET _ingest/pipeline/logs-osquery_manager.result@custom
 
 DELETE _ingest/pipeline/logs-osquery_manager.result@custom
 
-# 4. Delete the two pipelines.
+# 5. Delete the two pipelines.
 DELETE _ingest/pipeline/system-audit-osquery
 
 DELETE _ingest/pipeline/system-audit-osquery-changes
 
-# 5. OPTIONAL: this permanently deletes the install, update and removal history.
+# 6. OPTIONAL: this permanently deletes the install, update and removal history.
 DELETE logs-system_audit_osquery_changes

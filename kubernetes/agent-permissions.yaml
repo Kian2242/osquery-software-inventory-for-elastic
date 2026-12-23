@@ -1,0 +1,27 @@
+# Extra permissions the Elastic Agent DaemonSet needs to read packages in other containers.
+# These give the agent pod close to full control of the node. Get your platform team's approval first.
+#
+# Apply on top of your existing DaemonSet (change the namespace and names if yours differ):
+#   kubectl -n kube-system patch daemonset elastic-agent --patch-file agent-permissions.yaml
+#
+# If you deploy the agent with Helm or GitOps, make the same change there, or it will be reverted.
+spec:
+  template:
+    spec:
+      hostPID: true                  # see the processes of other containers
+      containers:
+        - name: elastic-agent
+          securityContext:
+            runAsUser: 0
+            capabilities:
+              add:
+                - SYS_ADMIN          # look into a container's filesystem
+                - SYS_PTRACE         # do so for containers that do not run as root
+          volumeMounts:
+            - name: varlog
+              mountPath: /var/log    # kubelet's log links give the pod and container names
+              readOnly: true
+      volumes:
+        - name: varlog
+          hostPath:
+            path: /var/log

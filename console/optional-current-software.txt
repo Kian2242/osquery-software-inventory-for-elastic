@@ -1,4 +1,5 @@
 # Optional: one document per installed program, per host and per Docker container.
+# Kubernetes is left out, because its pods move between hosts. See the README for a query.
 # Paste into Kibana > Dev Tools > Console and run each request in order.
 
 # 1. Destination index. "Latest" transforms do not copy mappings, so set them here.
@@ -28,7 +29,7 @@ PUT _transform/system-audit-current-software
     "query": { "bool": { "filter": [
       { "range": { "@timestamp": { "gte": "now-7d" } } },
       { "exists": { "field": "package.name" } }
-    ] } },
+    ], "must_not": [ { "exists": { "field": "orchestrator.type" } } ] } },
     "runtime_mappings": {
       "container_key": {
         "type": "keyword",

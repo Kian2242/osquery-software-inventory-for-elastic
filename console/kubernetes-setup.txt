@@ -1,0 +1,312 @@
+# Kubernetes container packages in System Audit format, via Osquery Manager
+# Paste into Kibana > Dev Tools > Console and run each request in order.
+# First apply kubernetes/agent-permissions.yaml, then run requests 1 to 8 in console/setup.txt.
+# If you set up Windows or Docker with an earlier version, run only its requests 2 and 5 again.
+
+# 1. The transform that finds changes across the whole cluster, so that a pod
+#    moving to another node is not reported as a removal and an install.
+PUT _transform/system-audit-osquery-kubernetes-changes
+{
+  "source": {
+    "index": [
+      "logs-osquery_manager.result-*",
+      ".ds-logs-system_audit.package-*"
+    ],
+    "query": {
+      "bool": {
+        "filter": [
+          {
+            "term": {
+              "tags": "osquery-system-audit-kubernetes"
+            }
+          },
+          {
+            "terms": {
+              "event.kind": [
+                "state",
+                "event"
+              ]
+            }
+          },
+          {
+            "range": {
+              "@timestamp": {
+                "gte": "now-48h"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "dest": {
+    "index": "logs-system_audit_osquery_changes",
+    "pipeline": "system-audit-osquery-changes"
+  },
+  "frequency": "1m",
+  "sync": {
+    "time": {
+      "field": "event.ingested",
+      "delay": "60s"
+    }
+  },
+  "pivot": {
+    "group_by": {
+      "group.space": {
+        "terms": {
+          "field": "data_stream.namespace"
+        }
+      },
+      "group.container": {
+        "terms": {
+          "field": "container.name"
+        }
+      },
+      "group.name": {
+        "terms": {
+          "field": "package.name"
+        }
+      }
+    },
+    "aggregations": {
+      "r": {
+        "scripted_metric": {
+          "init_script": "state.d = []",
+          "map_script": """
+// Changes hold the package under system.audit, inventories under system_audit. Use one name.
+def d = new HashMap(params['_source']);
+if (d.system_audit == null) { d.system_audit = d.remove('system').audit; }
+state.d.add(d);
+""",
+          "combine_script": "return state.d",
+          "reduce_script": """
+long ms(def d) { return ZonedDateTime.parse(d['@timestamp']).toInstant().toEpochMilli(); }
+String key(def d) { return d.system_audit.package.version + '|' + d.system_audit.package.release; }
+// The same package row on the same node.
+String row(def d) { return key(d) + '|' + d.agent.id + '|' + d.system_audit.package.size; }
+// The difference between the versions running before (base) and now (present), across all nodes.
+def result(def base, def present, def docs, long start) {
+  def added = new ArrayList(); def gone = new ArrayList();
+  for (k in present.keySet()) { if (!base.contains(k)) { added.add(docs[k]); } }
+  for (k in base) { if (!present.containsKey(k) && docs[k] != null) { gone.add(docs[k]); } }
+  String action; def list;
+  if (present.isEmpty() && !gone.isEmpty()) { action = 'package_removed'; list = gone; }
+  else if (!added.isEmpty()) { action = base.isEmpty() ? 'package_installed' : 'package_updated'; list = added; }
+  // Still running somewhere with a version it already had: a pod moved, or an old version was retired.
+  else { action = 'existing_package'; list = new ArrayList(); for (k in present.keySet()) { list.add(docs[k]); } }
+  if (list.isEmpty()) { return null; }
+  list.sort((x, y) -> x.system_audit.package.version.compareTo(y.system_audit.package.version));
+  return ['skip': false, 'action': action, 'start': start, 'doc': list[list.size() - 1],
+    'versions': list.stream().map(d -> d.system_audit.package.version).distinct().collect(Collectors.toList()),
+    'ids': list.stream().map(d -> d.system_audit.package.entity_id).filter(i -> i != null).distinct().collect(Collectors.toList())];
+}
+long HOUR = 3600000L;
+// Put the rows of each Osquery run together, then replay the runs in time order.
+def runs = new HashMap();
+for (s in states) { if (s == null) continue; for (d in s) {
+  String id = d.agent.id + '|' + d.event.kind + '|' + d.event.id;
+  if (!runs.containsKey(id)) { runs[id] = ['t': ms(d), 'agent': d.agent.id, 'state': d.event.kind == 'state', 'rows': new ArrayList()]; }
+  runs[id].rows.add(d);
+} }
+def order = new ArrayList(runs.values());
+order.sort((a, b) -> Long.compare(a.t, b.t));
+def present = new HashMap(); def docs = new HashMap(); def quiet = new HashMap(); def base = new HashSet();
+long start = -1L; long last = 0L; boolean seen = false; def out = null;
+for (r in order) {
+  long t = r.t; last = t;
+  // Changes within an hour of the first one belong together, so a rollout or a pod move is one event.
+  if (start < 0 || t - start > HOUR) {
+    start = -1L; seen = false;
+    // Forget nodes that have missed two inventories.
+    for (k in new ArrayList(present.keySet())) {
+      for (a in new ArrayList(present[k].keySet())) { if (t - present[k][a] > 26 * HOUR) { present[k].remove(a); } }
+      if (present[k].isEmpty()) { present.remove(k); }
+    }
+    base = new HashSet(present.keySet());
+  }
+  if (r.state) {
+    // An inventory records what is there. It is never a change by itself.
+    for (d in r.rows) {
+      String k = key(d);
+      if (!present.containsKey(k)) { present[k] = new HashMap(); quiet[row(d)] = t; base.add(k); }
+      present[k][r.agent] = t; docs[k] = d;
+    }
+    continue;
+  }
+  for (d in r.rows) { if (d.event.action != 'package_removed') continue;
+    String k = key(d);
+    quiet.remove(row(d));
+    if (present.containsKey(k)) { present[k].remove(r.agent); if (present[k].isEmpty()) { present.remove(k); } }
+    else if (!docs.containsKey(k)) { base.add(k); }
+    docs[k] = d;
+  }
+  for (d in r.rows) { if (d.event.action == 'package_removed') continue;
+    String k = key(d);
+    // This node's inventory reported this row just before its change check did: it is still new.
+    String q = row(d);
+    if (quiet.containsKey(q) && t - quiet[q] < HOUR) { base.remove(k); }
+    if (!present.containsKey(k)) { present[k] = new HashMap(); }
+    present[k][r.agent] = t; docs[k] = d;
+  }
+  if (start < 0 && !base.equals(present.keySet())) { start = t; }
+  if (start < 0) continue;
+  def now = result(base, present, docs, start);
+  if (now == null) continue;
+  if (now.action != 'existing_package') { seen = true; }
+  if (seen) { out = now; }
+}
+// Older events are already stored, and their history may no longer be complete.
+if (out == null || last - out.start > 24 * HOUR) { return ['skip': true]; }
+return out;
+"""
+        }
+      }
+    }
+  }
+}
+
+# 2. Start the transform.
+POST _transform/system-audit-osquery-kubernetes-changes/_start
+
+# 3. BEFORE this request, grant the reroute permission (README, step 3), or data is lost.
+#    Replace YOUR_AGENT_POLICY_ID with the policy of your Kubernetes agents.
+POST kbn:/api/osquery/packs
+{
+  "name": "kubernetes-system-audit",
+  "description": "Packages inside running Kubernetes containers, in System Audit format",
+  "enabled": true,
+  "policy_ids": [
+    "YOUR_AGENT_POLICY_ID"
+  ],
+  "queries": {
+    "kubernetes_software_changes": {
+      "query": "WITH logs AS (SELECT regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 1) AS pod, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 2) AS ns, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 3) AS ctr, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 4) AS id FROM file WHERE directory = '/var/log/containers'), procs AS (SELECT regex_match(cgroup_path, '([0-9a-f]{64})', 1) AS id, MIN(pid) AS pid FROM processes WHERE cgroup_path LIKE '%kubepods%' GROUP BY 1), boxes AS (SELECT p.pid, l.ns, l.ctr, COALESCE(regex_match(l.pod, '^(.+)-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[0-9]{8,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[0-9]+$', 1), l.pod) AS app FROM procs p JOIN logs l ON l.id = p.id WHERE regex_match(l.pod, '^(.+)-[0-9]{8,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1) IS NULL) SELECT DISTINCT b.ns || '/' || b.app || '/' || b.ctr AS container_name, b.ns AS namespace, b.app AS workload, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size * 1024 AS size, NULL AS installed FROM boxes b CROSS JOIN deb_packages d ON d.pid_with_namespace = b.pid WHERE d.status NOT LIKE 'deinstall ok%' UNION SELECT b.ns || '/' || b.app || '/' || b.ctr, b.ns, b.app, r.name, r.version, r.release, r.arch, 'rpm', r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') FROM boxes b CROSS JOIN rpm_packages r ON r.pid_with_namespace = b.pid;",
+      "interval": 900,
+      "timeout": 60,
+      "platform": "linux",
+      "snapshot": false,
+      "removed": true,
+      "ecs_mapping": {
+        "package.name": {
+          "field": "name"
+        },
+        "package.version": {
+          "field": "version"
+        },
+        "package.architecture": {
+          "field": "arch"
+        },
+        "package.type": {
+          "field": "type"
+        },
+        "package.size": {
+          "field": "size"
+        },
+        "package.installed": {
+          "field": "installed"
+        },
+        "container.name": {
+          "field": "container_name"
+        },
+        "orchestrator.namespace": {
+          "field": "namespace"
+        },
+        "orchestrator.resource.name": {
+          "field": "workload"
+        },
+        "orchestrator.type": {
+          "value": "kubernetes"
+        },
+        "event.category": {
+          "value": [
+            "package"
+          ]
+        },
+        "tags": {
+          "value": [
+            "osquery-system-audit",
+            "audit-system-package"
+          ]
+        }
+      }
+    },
+    "kubernetes_software_inventory": {
+      "query": "WITH logs AS (SELECT regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 1) AS pod, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 2) AS ns, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 3) AS ctr, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 4) AS id FROM file WHERE directory = '/var/log/containers'), procs AS (SELECT regex_match(cgroup_path, '([0-9a-f]{64})', 1) AS id, MIN(pid) AS pid FROM processes WHERE cgroup_path LIKE '%kubepods%' GROUP BY 1), boxes AS (SELECT p.pid, l.ns, l.ctr, COALESCE(regex_match(l.pod, '^(.+)-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[0-9]{8,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[0-9]+$', 1), l.pod) AS app FROM procs p JOIN logs l ON l.id = p.id) SELECT DISTINCT b.ns || '/' || b.app || '/' || b.ctr AS container_name, b.ns AS namespace, b.app AS workload, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size * 1024 AS size, NULL AS installed FROM boxes b CROSS JOIN deb_packages d ON d.pid_with_namespace = b.pid WHERE d.status NOT LIKE 'deinstall ok%' UNION SELECT b.ns || '/' || b.app || '/' || b.ctr, b.ns, b.app, r.name, r.version, r.release, r.arch, 'rpm', r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') FROM boxes b CROSS JOIN rpm_packages r ON r.pid_with_namespace = b.pid;",
+      "interval": 43200,
+      "timeout": 60,
+      "platform": "linux",
+      "snapshot": true,
+      "removed": false,
+      "ecs_mapping": {
+        "package.name": {
+          "field": "name"
+        },
+        "package.version": {
+          "field": "version"
+        },
+        "package.architecture": {
+          "field": "arch"
+        },
+        "package.type": {
+          "field": "type"
+        },
+        "package.size": {
+          "field": "size"
+        },
+        "package.installed": {
+          "field": "installed"
+        },
+        "container.name": {
+          "field": "container_name"
+        },
+        "orchestrator.namespace": {
+          "field": "namespace"
+        },
+        "orchestrator.resource.name": {
+          "field": "workload"
+        },
+        "orchestrator.type": {
+          "value": "kubernetes"
+        },
+        "event.category": {
+          "value": [
+            "package"
+          ]
+        },
+        "tags": {
+          "value": [
+            "osquery-system-audit",
+            "audit-system-package"
+          ]
+        }
+      }
+    },
+    "kubernetes_not_readable": {
+      "query": "WITH logs AS (SELECT regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 1) AS pod, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 2) AS ns, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 3) AS ctr, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\\.log$', 4) AS id FROM file WHERE directory = '/var/log/containers'), procs AS (SELECT regex_match(cgroup_path, '([0-9a-f]{64})', 1) AS id, MIN(pid) AS pid FROM processes WHERE cgroup_path LIKE '%kubepods%' GROUP BY 1), boxes AS (SELECT p.pid, l.ns, l.ctr, COALESCE(regex_match(l.pod, '^(.+)-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[0-9]{8,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[0-9]+$', 1), l.pod) AS app FROM procs p JOIN logs l ON l.id = p.id) SELECT DISTINCT b.ns || '/' || b.app || '/' || b.ctr AS container_name, b.ns AS namespace, b.app AS workload, 'no readable package database' AS reason FROM boxes b WHERE b.pid NOT IN (SELECT b.pid FROM boxes b CROSS JOIN deb_packages d ON d.pid_with_namespace = b.pid UNION SELECT b.pid FROM boxes b CROSS JOIN rpm_packages r ON r.pid_with_namespace = b.pid);",
+      "interval": 43200,
+      "timeout": 60,
+      "platform": "linux",
+      "snapshot": true,
+      "removed": false,
+      "ecs_mapping": {
+        "container.name": {
+          "field": "container_name"
+        },
+        "orchestrator.namespace": {
+          "field": "namespace"
+        },
+        "orchestrator.resource.name": {
+          "field": "workload"
+        },
+        "orchestrator.type": {
+          "value": "kubernetes"
+        },
+        "tags": {
+          "value": [
+            "kubernetes-packages-not-readable"
+          ]
+        }
+      }
+    }
+  }
+}
