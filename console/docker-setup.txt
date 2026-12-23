@@ -105,7 +105,7 @@ POST kbn:/api/osquery/packs
   ],
   "queries": {
     "container_software_changes": {
-      "query": "SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;",
+      "query": "SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size * 1024 AS size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;",
       "interval": 900,
       "timeout": 60,
       "platform": "linux",
@@ -156,7 +156,7 @@ POST kbn:/api/osquery/packs
       }
     },
     "container_software_inventory": {
-      "query": "SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;",
+      "query": "SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size * 1024 AS size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;",
       "interval": 43200,
       "timeout": 60,
       "platform": "linux",

@@ -145,7 +145,7 @@ A container is identified by host and container name. Replacing `web` with a new
 2. In **Osquery > Live queries**, run this on one Docker host and check the result:
 
 ```sql
-SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;
+SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size * 1024 AS size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;
 ```
 
 3. Grant the reroute permission on that policy ([step 3](#3-grant-the-reroute-permission)).
@@ -201,7 +201,7 @@ To collect the Docker host's own packages, add the System Audit integration to t
 - **Pipelines:** edit `console/setup.txt` and run requests 2 and 5 again.
 - **Transform:** run request 2 in `console/uninstall.txt`, then requests 7 and 8 in `console/setup.txt`. For Docker, use request 1 in `console/uninstall.txt`, then requests 1 and 2 in `console/docker-setup.txt`.
 - **How often it checks:** in **Osquery > Packs**, edit the pack and turn on **Override pack schedule** for **every** query before you click **Update pack**. Set the changes query to `900` (15 minutes) and the others to `43200` (12 hours). If you change only one query, Kibana drops the others' intervals and they run every hour. Changing only the interval does not make hosts send their full list again.
-- **Pack:** edit it in **Osquery > Packs**, and make the same change in its setup file. Changing a query makes each host send its full software list once, as `existing_package`.
+- **Pack:** edit it in **Osquery > Packs**, and make the same change in its setup file. After a query change, a host may send its full list once. If names and versions are the same, no false install, update or removal events are recorded.
 
 ## Uninstall
 
