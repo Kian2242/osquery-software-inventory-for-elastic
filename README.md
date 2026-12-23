@@ -27,15 +27,15 @@ Osquery can read this data, but its results land in a separate index, in a diffe
 - **Avoids duplicates:** changes are checked every 15 minutes, and the full list is sent every 12 hours.
 - **Follows Kubernetes workloads:** a pod that restarts or moves to another node is not reported as a change.
 
-It does **not** look up vulnerabilities (CVEs), or read packages in Alpine and distroless containers. See the limits for [Windows](#limits-and-differences-from-system-audit) and [Kubernetes](#kubernetes-limits).
+It does **not** look up vulnerabilities (CVEs), or read packages in Alpine and distroless containers. See the limits for [Windows](#limits-and-differences-from-system-audit) and [Kubernetes](docs/kubernetes.md#kubernetes-limits).
 
 ## Get started
 
 | To set up | Go to |
 |---|---|
 | Windows | [Before you start](#before-you-start), then [Setup](#setup) |
-| Docker | [Docker containers](#docker-containers) |
-| Kubernetes | [Kubernetes containers](#kubernetes-containers) |
+| Docker | [docs/docker.md](docs/docker.md) |
+| Kubernetes | [docs/kubernetes.md](docs/kubernetes.md) |
 | Any of them, with screenshots | [`setup-guide.pdf`](setup-guide.pdf) |
 
 Tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0. Pilot each pack on one machine or node before rolling it out. This is a community project, not an Elastic product.
@@ -45,13 +45,16 @@ Tested on Elastic 9.5.7 with System Audit 1.11.2 and Osquery Manager 1.37.0. Pil
 | File | Purpose |
 |---|---|
 | `console/setup.txt` | All setup requests, in order |
+| `setup.ps1` | Optional: sends those requests for you |
 | `console/docker-setup.txt` | Adds the Docker pack |
 | `console/kubernetes-setup.txt` | Adds the Kubernetes pack |
 | `kubernetes/agent-permissions.yaml` | Permissions the Kubernetes agents need |
 | `console/uninstall.txt` | Removes the setup |
 | `console/optional-current-software.txt` | Optional: an index of what is installed now |
 | `setup-guide.pdf` | Step-by-step screenshots of the Windows, Docker and Kubernetes setup, with results |
+| `docs/` | Docker and Kubernetes setup and limits |
 | `images/` | Test screenshots |
+| `tests/` | Check for `setup.ps1` |
 
 ## How it works
 
@@ -114,7 +117,11 @@ SELECT name, COALESCE(version, '') AS version, arch, CASE WHEN MAX(msi) = '1' TH
 
 ### 4. Run the setup requests
 
-Paste `console/setup.txt` into **Dev Tools > Console** and run the requests one at a time.
+Both options send the same requests. The script is a convenience, and nothing depends on it.
+
+#### Option A: by hand
+
+You see and run every request yourself, and no script or API key is needed. Paste `console/setup.txt` into **Dev Tools > Console** and run the requests one at a time.
 
 | Request | What it does | Note |
 |---|---|---|
@@ -127,6 +134,22 @@ Paste `console/setup.txt` into **Dev Tools > Console** and run the requests one 
 | 7 | Creates the transform | |
 | 8 | Starts the transform | |
 | 9 | Creates the pack and starts collection | Replace `YOUR_AGENT_POLICY_ID` first. The ID is in the policy page's URL |
+
+#### Option B: the script
+
+`setup.ps1` runs in Windows PowerShell 5.1 or PowerShell 7, from any computer that can reach Elasticsearch and Kibana. It sends the requests in `console/setup.txt`, so that file shows you exactly what will be created. It has no dependencies and downloads nothing.
+
+It checks your setup before changing anything. It stops if Osquery Manager or the reroute permission is missing, or if you already have your own `logs-osquery_manager.result@custom` pipeline. It never edits your agent policies.
+
+You need an encoded API key for a user who can do what is listed in [Before you start](#before-you-start). The script asks for it, and does not save it. Start with `-WhatIf`, which only lists the changes:
+
+```powershell
+.\setup.ps1 -Target Windows -PolicyId YOUR_AGENT_POLICY_ID -ElasticsearchUrl https://your-elasticsearch:9200 -KibanaUrl https://your-kibana:5601 -WhatIf
+```
+
+If the list looks right, run it again without `-WhatIf`. If Windows blocks the script because it was downloaded, read it, then run `Unblock-File .\setup.ps1`.
+
+**Status:** tested against a simulated Elasticsearch and Kibana only (`tests/test_setup.py`), not yet on a real cluster. Option A is the method tested on Elastic 9.5.7.
 
 ### 5. Check that it works
 
@@ -148,7 +171,7 @@ For each additional Windows policy, in this order:
 2. Grant the reroute permission (step 3).
 3. Edit the `windows-system-audit` pack in **Osquery > Packs** and add the policy.
 
-Run the setup requests only once, not once per policy.
+Run the setup requests or the script only once, not once per policy.
 
 ## Using the data
 
@@ -169,137 +192,6 @@ FROM logs-system_audit.package-*
 
 If you need that list often, or want alerts on it, use `console/optional-current-software.txt`. If you installed that index before Docker support was added, stop and delete the `system-audit-current-software` transform and its index, then run the file again.
 
-## Docker containers
-
-The Docker pack runs on the **Docker host** and reads the package databases of running Linux containers. It uses the same pipelines, index and dashboard as Windows.
-
-A container is identified by host and container name. Replacing `web` with a newer image therefore shows `package_updated` for the packages that changed, and nothing for the rest.
-
-### Set up Docker
-
-1. Install Elastic Agent directly on the Docker host, running as root. Add Osquery Manager to its policy.
-2. In **Osquery > Live queries**, run this on one Docker host and check the result:
-
-```sql
-SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, d.name, d.version, '' AS release, d.arch, 'dpkg' AS type, d.size * 1024 AS size, NULL AS installed FROM docker_containers c JOIN deb_packages d ON d.pid_with_namespace = c.pid WHERE c.pid > 0 AND d.status NOT LIKE 'deinstall ok%' UNION ALL SELECT ltrim(c.name, '/') AS container_name, c.id AS container_id, c.image AS container_image, r.name, r.version, r.release, r.arch, 'rpm' AS type, r.size, strftime('%Y-%m-%dT%H:%M:%SZ', r.install_time, 'unixepoch') AS installed FROM docker_containers c JOIN rpm_packages r ON r.pid_with_namespace = c.pid WHERE c.pid > 0;
-```
-
-3. Grant the reroute permission on that policy ([step 3](#3-grant-the-reroute-permission)).
-4. Run requests 1 to 8 in `console/setup.txt`. If you set up Windows with an earlier version, run only requests 2 and 5 again. Windows collection keeps working as before, and request 5 also fixes removed software staying listed in the optional current software index.
-5. Run `console/docker-setup.txt`, replacing `YOUR_AGENT_POLICY_ID` first.
-
-To collect the Docker host's own packages, add the System Audit integration to the same policy.
-
-### Find Docker data
-
-| To see | Filter |
-|---|---|
-| Container packages only | `container.name : *` |
-| Host packages only | `not container.name : *` |
-| Containers that could not be read, in `logs-osquery_manager.result-*` | `tags : "docker-packages-not-readable"` |
-
-**The System Audit dashboard adds container packages to the Docker host's totals.** Use the filters above to separate them.
-
-### Docker limits
-
-- **Alpine and distroless containers cannot be read.** They are listed every 12 hours under the tag above, so check it before treating a container as covered.
-- **Starting or stopping a container** records all its packages as `package_installed` or `package_removed`. Take this into account in alerts. The same happens to every container if Docker is down during a check.
-- **Changing container names** are treated as different containers, so upgrades show as removals and installs. This affects containers started without `--name`, and Docker Swarm tasks.
-- **Containers that stop between checks** (every 15 minutes) can be missed.
-- **Only deb and rpm packages** are collected, not libraries from npm, pip or similar.
-- **`container.image.name`** becomes a `sha256:` ID if the tag is moved to another image while the container is running.
-- **Install date** is recorded for rpm packages only. In a container it is when the image was built.
-- **Entity ID** also includes the container name, so the same package in two containers has two IDs.
-- **The agent log** repeats `Failed to open the dpkg database` for distroless containers. This is expected.
-- Windows containers and Podman have not been tested.
-
-## Kubernetes containers
-
-The Kubernetes pack runs in the Elastic Agent DaemonSet, one agent per node, and reads the package databases of all running containers on that node. Nothing is installed on the nodes or in your pods. It uses the same pipelines, index and dashboard as Windows and Docker.
-
-It does not depend on Docker or on one Kubernetes distribution. It finds containers through the Linux kernel and the log links that kubelet creates in `/var/log/containers`.
-
-**Status:** tested end to end on k3s 1.32 (containerd) with one real node, and with simulated data for several nodes. The agent ran as a DaemonSet pod with the permissions file below. It has **not** been run on Talos. Talos creates the same log links, but pilot it there first. EKS, AKS, GKE and OpenShift have not been tested either.
-
-### What it needs
-
-`kubernetes/agent-permissions.yaml` adds `hostPID`, `SYS_ADMIN` and `SYS_PTRACE` to the agent pod, which must run as root. **Together these give the agent pod close to full control of the node.** Get approval from whoever owns the cluster first.
-
-- The agent's namespace must allow privileged pods. If yours blocks them, it needs the label `pod-security.kubernetes.io/enforce: privileged`.
-- The OS chart needs `/etc/machine-id` mounted from the node. Elastic's standard manifest already does this.
-- Nodes with AppArmor (often Ubuntu or Debian) may also need `appArmorProfile: {type: Unconfined}` on the agent container.
-- Nodes with SELinux enforcing, such as OpenShift, may need a custom policy or a privileged container.
-- Nodes where you cannot add permissions, such as EKS Fargate or GKE Autopilot, will not work.
-
-### Set up Kubernetes
-
-Follow this order. **If the pack runs before the permissions are in place, every package is later reported as newly installed.**
-
-1. Apply the permissions, and wait for the agents to restart:
-
-```bash
-kubectl -n kube-system patch daemonset elastic-agent --patch-file kubernetes/agent-permissions.yaml
-```
-
-2. In **Osquery > Live queries**, run this on one node:
-
-```sql
-WITH logs AS (SELECT regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\.log$', 1) AS pod, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\.log$', 2) AS ns, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\.log$', 3) AS ctr, regex_match(filename, '^([^_]+)_([^_]+)_(.+)-([0-9a-f]{64})\.log$', 4) AS id FROM file WHERE directory = '/var/log/containers'), procs AS (SELECT regex_match(cgroup_path, '([0-9a-f]{64})', 1) AS id, MIN(pid) AS pid FROM processes WHERE cgroup_path LIKE '%kubepods%' GROUP BY 1), boxes AS (SELECT p.pid, l.ns, l.ctr, COALESCE(regex_match(l.pod, '^(.+)-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[0-9]{8,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[bcdfghjklmnpqrstvwxz2456789]{5}$', 1), regex_match(l.pod, '^(.+)-[0-9]+$', 1), l.pod) AS app FROM procs p JOIN logs l ON l.id = p.id) SELECT b.ns AS namespace, b.app AS workload, b.ctr AS container, (SELECT COUNT(*) FROM deb_packages d WHERE d.pid_with_namespace = b.pid) + (SELECT COUNT(*) FROM rpm_packages r WHERE r.pid_with_namespace = b.pid) AS packages FROM boxes b;
-```
-
-   You should see your workloads with a package count. **An empty result means the permissions are not working**, even though Fleet shows the agent as healthy. A count of 0 means the container has no deb or rpm database.
-
-3. Grant the reroute permission on the agents' policy ([step 3](#3-grant-the-reroute-permission)).
-4. Run requests 1 to 8 in `console/setup.txt`. If you set up Windows or Docker with an earlier version, run only requests 2 and 5 again.
-5. Run `console/kubernetes-setup.txt`, replacing `YOUR_AGENT_POLICY_ID` first.
-
-Use a separate agent policy with its own **namespace** for each cluster. Otherwise workloads with the same name in two clusters are treated as one.
-
-### How changes are found
-
-`container.name` is `namespace/workload/container`, for example `shop/web/nginx`. The workload is the pod name without its random ending.
-
-Versions are compared across the whole cluster, not per node. Changes within an hour of the first one are treated as one:
-
-| What happened | Recorded as |
-|---|---|
-| New image with a newer package | One `package_updated` per changed package, however many replicas |
-| Pod restarts or moves to another node | Nothing |
-| Workload deleted or scaled to zero | `package_removed` |
-| New workload | `package_installed` |
-
-If a pod moves, a `package_removed` or `package_updated` event can appear for up to about 20 minutes, until the other node reports. It is then corrected in place. Take this into account in alerts.
-
-### Find Kubernetes data
-
-| To see | Filter |
-|---|---|
-| Kubernetes packages only | `orchestrator.type : "kubernetes"` |
-| One Kubernetes namespace | `orchestrator.namespace : "shop"` |
-| Containers that could not be read, in `logs-osquery_manager.result-*` | `tags : "kubernetes-packages-not-readable"` |
-
-For what is running now, use this over the last 13 hours instead of the query in [Using the data](#using-the-data):
-
-```esql
-FROM logs-system_audit.package-*
-| WHERE orchestrator.type == "kubernetes" AND event.action != "package_removed"
-| STATS last_seen = MAX(@timestamp), nodes = COUNT_DISTINCT(agent.id) BY container.name, package.name, package.version
-| SORT container.name, package.name
-```
-
-It can include versions that were replaced within that time.
-
-### Kubernetes limits
-
-- **Alpine and distroless containers cannot be read.** They are listed every 12 hours under the tag above.
-- **The image name, pod name and container ID are not collected.**
-- **The operating system shown** is that of the agent's own image, not of the node or the container.
-- **CronJob pods** are in the 12-hour inventory only if they are running at that moment. Their changes are not tracked.
-- **Short-lived pods** that start and stop between checks (every 15 minutes) are missed.
-- **An upgrade rolled back within an hour** leaves no event.
-- **Pods named by hand** that end in a dash and a number are grouped under the name without it.
-- **Only deb and rpm packages** are collected, not libraries from npm, pip or similar.
-
 ## Limits and differences from System Audit
 
 - **Change events are in their own index**, described above. System Audit's retention settings do not apply to it, and nothing deletes old events.
@@ -317,7 +209,7 @@ It can include versions that were replaced within that time.
 |---|---|
 | No data at all | Step 3, then search the agent logs for `is unauthorized for API key` |
 | Inventory arrives but changes do not | The transform `system-audit-osquery-changes` (Docker: `system-audit-osquery-docker-changes`, Kubernetes: `system-audit-osquery-kubernetes-changes`) is started and healthy, in **Stack Management > Transforms** |
-| Kubernetes agents are healthy but send nothing | The agent pod's permissions. Run the check in [Set up Kubernetes](#set-up-kubernetes) |
+| Kubernetes agents are healthy but send nothing | The agent pod's permissions. Run the check in [Set up Kubernetes](docs/kubernetes.md#set-up-kubernetes) |
 | Inventory documents stay in the Osquery results index | `error.message` and `tags` on those documents |
 
 ## Making changes
@@ -334,3 +226,7 @@ To remove Docker only, delete the `docker-system-audit` pack and run request 1 i
 To remove everything:
 
 Delete the `windows-system-audit`, `docker-system-audit` and `kubernetes-system-audit` packs in **Osquery > Packs**, then follow `console/uninstall.txt`. You can then remove the reroute permission from each policy.
+
+## License
+
+[MIT](LICENSE)
